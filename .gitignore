@@ -1,0 +1,22 @@
+node_modules/
+.env
+.env.*
+!.env.example
+runs/
+dist/
+coverage/
+.DS_Store
+
+# NightOwl runtime data (never publish local state)
+data/*
+!data/.gitkeep
+
+# Generated backups
+*.bak
+
+# Local Omega API investigation artifacts
+inspect-omega.mjs
+omega-api-summary.txt
+omega-final-signatures.txt
+omega-node-schema.txt
+omega-workflow-schema.txt
