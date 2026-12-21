@@ -6,8 +6,10 @@
     "scripts": {
         "start": "node src/index.mjs",
         "test": "node tests/recovery.test.mjs",
+        "test:multi-agent": "node tests/multi-agent.test.mjs",
         "test:tirion": "node tests/tirion-smoke.test.mjs",
-        "omega:smoke": "node src/omega-workflow.mjs"
+        "omega:smoke": "node src/omega-workflow.mjs",
+        "multi-agent": "node src/multi-agent.mjs"
     },
     "keywords": [],
     "author": "",

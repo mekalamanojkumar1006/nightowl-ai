@@ -1,4 +1,4 @@
-﻿import { spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 
 export function runTirion(prompt, options = {}) {
   if (typeof prompt !== "string" || !prompt.trim()) {
@@ -8,6 +8,8 @@ export function runTirion(prompt, options = {}) {
   const executable = process.env.TIRION_EXE || "tirion";
   const timeoutMs = options.timeoutMs ?? 120000;
   const access = options.access ?? "manual";
+  const cwd = options.cwd ?? process.cwd();
+  const env = options.env ?? process.env;
 
   return new Promise((resolve, reject) => {
     const child = spawn(
@@ -16,8 +18,8 @@ export function runTirion(prompt, options = {}) {
       {
         shell: false,
         windowsHide: true,
-        cwd: process.cwd(),
-        env: process.env
+        cwd,
+        env
       }
     );
 

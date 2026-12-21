@@ -1,4 +1,4 @@
-﻿name: NightOwl Quality Gate
+name: NightOwl Quality Gate
 
 on:
   push:
@@ -34,6 +34,9 @@ jobs:
 
       - name: Run recovery tests
         run: npm test
+
+      - name: Run multi-agent orchestration tests
+        run: npm run test:multi-agent
 
       - name: Run Omega cross-process recovery tests
         run: node tests/omega-recovery.test.mjs
