@@ -71,13 +71,23 @@ export function isProtectedPath(filePath) {
   return PROTECTED_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
+function trimEdgeDashes(value) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value[start] === "-") {
+    start += 1;
+  }
+  while (end > start && value[end - 1] === "-") {
+    end -= 1;
+  }
+  return value.slice(start, end);
+}
+
 export function sanitizeIdSegment(value, fallback = "item") {
-  const cleaned = String(value ?? "")
+  const collapsed = String(value ?? "")
     .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+/, "")
-    .replace(/-+$/, "")
-    .slice(0, 48);
+    .replace(/[^a-z0-9-]+/g, "-");
+  const cleaned = trimEdgeDashes(collapsed).slice(0, 48);
   return cleaned || fallback;
 }
 

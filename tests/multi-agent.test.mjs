@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { test, before, after } from "node:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -34,6 +35,7 @@ import {
 } from "../src/agents/github-agent.mjs";
 import { readJournal, updateTask, taskIdFor } from "../src/core/journal.mjs";
 import { createEventLogger, readEvents, OBSERVABILITY_EVENTS } from "../src/core/event-log.mjs";
+import { sanitizeIdSegment, isProtectedPath, detectSecretPatterns } from "../src/core/safety.mjs";
 
 const childMode = process.argv[2];
 
@@ -702,41 +704,34 @@ async function testGracefulShutdownAndSecretRedaction(baseDir) {
   console.log("PASS 7 & 8: Secret redaction and graceful shutdown/resumption verified.");
 }
 
-async function runParentSuite() {
-  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "nightowl-phase1-"));
-  const omegaHome = path.join(baseDir, "omega-home");
-  await fs.mkdir(omegaHome, { recursive: true });
-  const originalOmegaHome = process.env.OMEGA_HOME;
-  const originalStoreKey = process.env.OMEGA_STORE_KEY;
-  const ephemeralStoreKey = originalStoreKey || randomBytes(32).toString("base64");
-  const testEnv = { OMEGA_HOME: omegaHome, OMEGA_STORE_KEY: ephemeralStoreKey };
-  process.env.OMEGA_HOME = omegaHome;
-  process.env.OMEGA_STORE_KEY = ephemeralStoreKey;
-
+if (childMode && childMode.startsWith("child-")) {
   try {
+    await runCrossProcessChild();
+  } catch (error) {
+    console.error("\nMULTI-AGENT CHILD PROCESS FAILED:");
+    console.error(error);
+    process.exitCode = 1;
+  }
+} else {
+  let baseDir;
+  let testEnv;
+  let originalOmegaHome;
+  let originalStoreKey;
+
+  before(async () => {
+    baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "nightowl-phase1-"));
+    const omegaHome = path.join(baseDir, "omega-home");
+    await fs.mkdir(omegaHome, { recursive: true });
+    originalOmegaHome = process.env.OMEGA_HOME;
+    originalStoreKey = process.env.OMEGA_STORE_KEY;
+    const ephemeralStoreKey = originalStoreKey || randomBytes(32).toString("base64");
+    testEnv = { OMEGA_HOME: omegaHome, OMEGA_STORE_KEY: ephemeralStoreKey };
+    process.env.OMEGA_HOME = omegaHome;
+    process.env.OMEGA_STORE_KEY = ephemeralStoreKey;
     console.log("\n=== NIGHTOWL PHASE 1 MULTI-AGENT TEST SUITE ===");
-    await testOrderStructuredInputsAndApproval(baseDir);
-    await testCrossProcessRestart(baseDir, testEnv);
-    await testFailuresAndSafety(baseDir);
-    await testDuplicatesAndDeduplication(baseDir);
-    await testHumanApprovalRejection(baseDir);
-    await testGracefulShutdownAndSecretRedaction(baseDir);
+  });
 
-    // Aggregate check for all 9 required observability event names across suite logs.
-    const runsRoot = path.join(baseDir, "runs");
-    const runDirs = await fs.readdir(runsRoot);
-    const seen = new Set();
-    for (const dir of runDirs) {
-      const items = await readEvents(dir, { runsDir: runsRoot });
-      for (const item of items) seen.add(item.event);
-    }
-    for (const required of OBSERVABILITY_EVENTS) {
-      assert.ok(seen.has(required), `Required observability event never emitted: ${required}`);
-    }
-
-    console.log("PASS: All 9 required JSONL observability events verified.");
-    console.log("\nALL MULTI-AGENT PHASE 1 TESTS PASSED.");
-  } finally {
+  after(async () => {
     if (originalOmegaHome === undefined) {
       delete process.env.OMEGA_HOME;
     } else {
@@ -747,18 +742,59 @@ async function runParentSuite() {
     } else {
       process.env.OMEGA_STORE_KEY = originalStoreKey;
     }
-    await fs.rm(baseDir, { recursive: true, force: true });
-  }
-}
+    if (baseDir) {
+      await fs.rm(baseDir, { recursive: true, force: true });
+    }
+  });
 
-try {
-  if (childMode && childMode.startsWith("child-")) {
-    await runCrossProcessChild();
-  } else {
-    await runParentSuite();
-  }
-} catch (error) {
-  console.error("\nMULTI-AGENT TEST SUITE FAILED:");
-  console.error(error);
-  process.exitCode = 1;
+  test("four agents execute in order with exact structured inputs and human approval", async () => {
+    await testOrderStructuredInputsAndApproval(baseDir);
+  });
+
+  test("completed agents are not re-executed across separate Node processes", async () => {
+    await testCrossProcessRestart(baseDir, testEnv);
+  });
+
+  test("failed and unsafe stages are rejected, never marked completed, and retries are logged", async () => {
+    await testFailuresAndSafety(baseDir);
+  });
+
+  test("duplicate task IDs are safely deduplicated and rejected under strict policy", async () => {
+    await testDuplicatesAndDeduplication(baseDir);
+  });
+
+  test("human approval rejection stops workflow and blocks publication", async () => {
+    await testHumanApprovalRejection(baseDir);
+  });
+
+  test("secret redaction and graceful shutdown/resumption work cleanly", async () => {
+    await testGracefulShutdownAndSecretRedaction(baseDir);
+  });
+
+  test("sanitizeIdSegment handles long dash runs linearly and safety checks remain intact", () => {
+    assert.equal(sanitizeIdSegment("--NightOwl_Task 01--"), "nightowl-task-01");
+    assert.equal(sanitizeIdSegment("---", "fallback"), "fallback");
+    const started = performance.now();
+    assert.equal(sanitizeIdSegment(`${"-".repeat(60000)}a`), "a");
+    assert.ok(performance.now() - started < 500, "sanitizeIdSegment should run in linear time.");
+    assert.equal(isProtectedPath(".env"), true);
+    assert.equal(isProtectedPath(".github/workflows/quality.yml"), true);
+    assert.equal(isProtectedPath("src/safe-module.mjs"), false);
+    assert.ok(detectSecretPatterns(makeFakeGitHubToken()).includes("github_classic_token"));
+  });
+
+  test("all 9 required JSONL observability events are emitted", async () => {
+    const runsRoot = path.join(baseDir, "runs");
+    const runDirs = await fs.readdir(runsRoot);
+    const seen = new Set();
+    for (const dir of runDirs) {
+      const items = await readEvents(dir, { runsDir: runsRoot });
+      for (const item of items) seen.add(item.event);
+    }
+    for (const required of OBSERVABILITY_EVENTS) {
+      assert.ok(seen.has(required), `Required observability event never emitted: ${required}`);
+    }
+    console.log("PASS: All 9 required JSONL observability events verified.");
+    console.log("\nALL MULTI-AGENT PHASE 1 TESTS PASSED.");
+  });
 }
