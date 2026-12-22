@@ -6,8 +6,11 @@
     "scripts": {
         "start": "node src/index.mjs",
         "test": "node tests/recovery.test.mjs",
+        "test:multi-agent": "node tests/multi-agent.test.mjs",
+        "test:coverage": "node -e \"import('node:fs').then(fs=>fs.mkdirSync('coverage',{recursive:true}))\" && node --test --experimental-test-coverage --test-coverage-include=src/**/*.mjs --test-coverage-include-all --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info tests/recovery.test.mjs tests/multi-agent.test.mjs tests/agents-and-core.test.mjs tests/omega-recovery.test.mjs",
         "test:tirion": "node tests/tirion-smoke.test.mjs",
-        "omega:smoke": "node src/omega-workflow.mjs"
+        "omega:smoke": "node src/omega-workflow.mjs",
+        "multi-agent": "node src/multi-agent.mjs"
     },
     "keywords": [],
     "author": "",

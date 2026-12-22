@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import {
   createOmega,
@@ -100,7 +101,7 @@ function buildWorkflow() {
       tools: [planner, worker, reviewer],
       journal: {
         store: new FileOmegaDurableTaskJournalStore(
-          path.resolve("data", `${runId}.tool-journal.jsonl`)
+          path.join(path.dirname(storePath), `${runId}.tool-journal.jsonl`)
         ),
         runId
       }
@@ -221,9 +222,25 @@ async function resumeProcess() {
 async function parentTest() {
   const id = randomUUID();
   const testRunId = `omega-recovery-${id}`;
-  const testStore = path.resolve("data", `${testRunId}.json`);
-  const testLog = path.resolve("runs", testRunId, "events.jsonl");
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "nightowl-omega-recovery-"));
+  const omegaHome = path.join(tempRoot, "omega-home");
+  await mkdir(omegaHome, { recursive: true });
+  const testStoreKey = randomBytes(32).toString("base64");
+  const testStore = path.join(tempRoot, "data", `${testRunId}.json`);
+  const testLog = path.join(tempRoot, "runs", testRunId, "events.jsonl");
+  const journalPath = path.join(tempRoot, "data", `${testRunId}.tool-journal.jsonl`);
   const script = path.resolve("tests", "omega-recovery.test.mjs");
+
+  const originalOmegaHome = process.env.OMEGA_HOME;
+  const originalStoreKey = process.env.OMEGA_STORE_KEY;
+  process.env.OMEGA_HOME = omegaHome;
+  process.env.OMEGA_STORE_KEY = testStoreKey;
+
+  const childEnv = {
+    ...process.env,
+    OMEGA_HOME: omegaHome,
+    OMEGA_STORE_KEY: testStoreKey
+  };
 
   function runChild(childMode) {
     const result = spawnSync(
@@ -233,7 +250,7 @@ async function parentTest() {
         cwd: process.cwd(),
         encoding: "utf8",
         timeout: 120000,
-        env: process.env,
+        env: childEnv,
         windowsHide: true
       }
     );
@@ -249,67 +266,85 @@ async function parentTest() {
     );
   }
 
-  console.log("\n=== OMEGA CROSS-PROCESS RECOVERY TEST ===");
-  console.log("Test run:", testRunId);
+  try {
+    console.log("\n=== OMEGA CROSS-PROCESS RECOVERY TEST ===");
+    console.log("Test run:", testRunId);
 
-  // First independent Node process.
-  runChild("pause");
+    // First independent Node process.
+    runChild("pause");
 
-  // Confirm the first process left a durable waiting run.
-  const store = new FileWorkflowRunStore(testStore);
-  const records = await store.readRecords();
-  const waitingRecord = [...records.values()].find(
-    item => item.metadata?.threadId === testRunId
-  );
+    // Verify encrypted persistence on disk without weakening encryption.
+    const encryptedStoreRaw = await readFile(testStore, "utf8");
+    assert.ok(
+      !encryptedStoreRaw.includes(task),
+      "Workflow store unexpectedly contained plaintext task data."
+    );
+    const markerRaw = await readFile(`${testStore}.encrypted`, "utf8");
+    assert.ok(markerRaw.trim().length > 0, "Missing encrypted store marker.");
 
-  assert.ok(waitingRecord, "First process did not persist a run.");
-  assert.equal(waitingRecord.status, "waiting");
+    // Confirm the first process left a durable waiting run.
+    const store = new FileWorkflowRunStore(testStore);
+    const records = await store.readRecords();
+    const waitingRecord = [...records.values()].find(
+      item => item.metadata?.threadId === testRunId
+    );
 
-  // Second independent Node process.
-  runChild("resume");
+    assert.ok(waitingRecord, "First process did not persist a run.");
+    assert.equal(waitingRecord.status, "waiting");
 
-  const journalPath = path.resolve(
-    "data",
-    `${testRunId}.tool-journal.jsonl`
-  );
-  const journalContents = await readFile(journalPath, "utf8");
+    // Second independent Node process.
+    runChild("resume");
 
-  assert.ok(
-    journalContents.trim().length > 0,
-    "Durable tool journal was not persisted."
-  );
+    const journalContents = await readFile(journalPath, "utf8");
 
-  console.log("PASS: Durable tool journal persisted across processes.");
+    assert.ok(
+      journalContents.trim().length > 0,
+      "Durable tool journal was not persisted."
+    );
 
-  // Verify the durable result and execution counts.
-  const finalRecords = await store.readRecords();
-  const finalRecord = finalRecords.get(waitingRecord.id);
+    console.log("PASS: Durable tool journal persisted across processes.");
 
-  assert.ok(finalRecord, "Final durable record is missing.");
-  assert.equal(finalRecord.status, "succeeded");
+    // Verify the durable result and execution counts.
+    const finalRecords = await store.readRecords();
+    const finalRecord = finalRecords.get(waitingRecord.id);
 
-  const lines = (await readFile(testLog, "utf8"))
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map(line => JSON.parse(line));
+    assert.ok(finalRecord, "Final durable record is missing.");
+    assert.equal(finalRecord.status, "succeeded");
 
-  const count = name => lines.filter(item => item.event === name).length;
+    const lines = (await readFile(testLog, "utf8"))
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map(line => JSON.parse(line));
 
-  assert.equal(count("planner.completed"), 1, "Planner executed more than once.");
-  assert.equal(count("worker.completed"), 1, "Worker did not execute exactly once.");
-  assert.equal(count("reviewer.completed"), 1, "Reviewer did not execute exactly once.");
+    const count = name => lines.filter(item => item.event === name).length;
 
-  console.log("\n=== RECOVERY TEST RESULTS ===");
-  console.log("PASS: Two separate Node.js processes executed.");
-  console.log("PASS: Encrypted checkpoint store survived process exit.");
-  console.log("PASS: Planner was executed exactly once.");
-  console.log("PASS: Worker executed after restart.");
-  console.log("PASS: Reviewer executed after restart.");
-  console.log("PASS: Durable run completed successfully.");
-  console.log("PASS: No completed test stage was repeated.");
-  console.log("\nTest store:", testStore);
-  console.log("Test log:", testLog);
-  console.log("\nOMEGA CROSS-PROCESS RECOVERY TEST PASSED.");
+    assert.equal(count("planner.completed"), 1, "Planner executed more than once.");
+    assert.equal(count("worker.completed"), 1, "Worker did not execute exactly once.");
+    assert.equal(count("reviewer.completed"), 1, "Reviewer did not execute exactly once.");
+
+    console.log("\n=== RECOVERY TEST RESULTS ===");
+    console.log("PASS: Two separate Node.js processes executed.");
+    console.log("PASS: Isolated ephemeral encryption key used (no user store.key touched).");
+    console.log("PASS: Encrypted checkpoint store survived process exit.");
+    console.log("PASS: Planner was executed exactly once.");
+    console.log("PASS: Worker executed after restart.");
+    console.log("PASS: Reviewer executed after restart.");
+    console.log("PASS: Durable run completed successfully.");
+    console.log("PASS: No completed test stage was repeated.");
+    console.log("\nOMEGA CROSS-PROCESS RECOVERY TEST PASSED.");
+  } finally {
+    if (originalOmegaHome === undefined) {
+      delete process.env.OMEGA_HOME;
+    } else {
+      process.env.OMEGA_HOME = originalOmegaHome;
+    }
+    if (originalStoreKey === undefined) {
+      delete process.env.OMEGA_STORE_KEY;
+    } else {
+      process.env.OMEGA_STORE_KEY = originalStoreKey;
+    }
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 }
 
 try {
